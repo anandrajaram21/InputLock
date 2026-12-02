@@ -10,12 +10,44 @@ permissions:
 jobs:
   build:
     runs-on: macos-latest
+    env:
+      # Optional: add these repo secrets to ship a signed + notarized build.
+      MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}            # base64 of Developer ID .p12
+      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}    # app-specific password
     steps:
       - uses: actions/checkout@v4
+
+      - name: Import signing certificate
+        if: env.MACOS_CERT_P12 != ''
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/build.keychain"
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p ci "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p ci "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k ci "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN"
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | grep "Developer ID Application" | head -1 | awk -F'"' '{print $2}')
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
       - name: Build app
         run: ./scripts/build-app.sh
+
+      - name: Notarize
+        if: env.SIGN_IDENTITY != ''
+        run: |
+          ditto -c -k --keepParent build/InputLock.app build/notarize.zip
+          xcrun notarytool submit build/notarize.zip --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple build/InputLock.app
+
       - name: Zip
         run: cd build && ditto -c -k --keepParent InputLock.app InputLock.zip
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
